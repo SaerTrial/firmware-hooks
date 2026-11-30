@@ -20,6 +20,12 @@ int hook_reg_index(const char *name)
             return i;
         }
     }
+    if (!g_ascii_strcasecmp(name, "sp")) {
+        return 13;
+    }
+    if (!g_ascii_strcasecmp(name, "lr")) {
+        return 14;
+    }
     return -1;
 }
 

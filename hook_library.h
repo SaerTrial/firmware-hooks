@@ -17,6 +17,7 @@
 typedef struct CPUState CPUState;   /* the engine's CPU; a hook only passes it on */
 typedef uint64_t vaddr;             /* a guest address */
 typedef void (*hook_fn)(CPUState *cs);
+typedef void (*hook_data_fn)(CPUState *cs, void *data);     /* a hook with its data */
 
 /*
  * Raise this when a call in the table changes. A call added at the end does
@@ -38,6 +39,18 @@ typedef struct HookLibraryApi {
     void (*write_mem)(CPUState *cs, vaddr addr, const void *buf, size_t len);
     void (*input_to_guest)(CPUState *cs, vaddr addr, size_t len);
     void (*vlog)(const char *fmt, va_list ap) __attribute__((format(printf, 1, 0)));
+    /* Register a hook that the engine calls as fn(cs, data). The Python
+     * bridge uses it: one C function runs every Python hook. */
+    void (*register_hook_data)(const char *name, hook_data_fn fn, void *data);
+    /* Run fn(cs, data); a guest fault inside it (read_mem or arg reading
+     * memory where nothing is mapped) ends fn there, and the guest does not
+     * take it. Returns 0, or -1 after a fault. The Python bridge runs its
+     * reads this way: the fault would otherwise leave the Python interpreter
+     * by a longjmp, which breaks it. */
+    int (*catch_fault)(CPUState *cs, hook_data_fn fn, void *data);
+    /* How many bytes from addr, up to len, are writable guest RAM: where
+     * write_mem and input_to_guest may write. */
+    size_t (*ram_len)(CPUState *cs, vaddr addr, size_t len);
 } HookLibraryApi;
 
 /*
@@ -47,5 +60,13 @@ typedef struct HookLibraryApi {
  * built for a table that this engine does not have.
  */
 int firmware_hooks_init(const HookLibraryApi *api) __attribute__((visibility("default")));
+
+/*
+ * The second entry point, only in firmware-hooks-python.so (hook_python.c).
+ * The engine calls it for each .py file in the configuration's "hook_files",
+ * after firmware_hooks_init(). It imports the file, whose hooks register
+ * through `api`. It returns 0, or -1 after printing the Python error.
+ */
+int firmware_hooks_load_file(const char *path) __attribute__((visibility("default")));
 
 #endif

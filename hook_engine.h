@@ -13,8 +13,9 @@
 #include "qapi/qmp/qdict.h"
 
 /*
- * Load the engine's hook library (firmware-hooks.so), then read "symbols",
- * "boot" and "patch" from the configuration; exits on any mistake.
+ * Load the engine's hook library (firmware-hooks.so) and the Python hooks
+ * in "hook_files", then read "symbols", "boot" and "patch" from the
+ * configuration; exits on any mistake.
  */
 void hook_load_config(QDict *conf, const char *config_path);
 /* If `pc` is patched: run its hook and return to the caller, then answer true. */
@@ -62,6 +63,8 @@ void hook_set_ret(CPUState *cs, uint64_t val);                       /* abi.c */
 void hook_read_mem(CPUState *cs, vaddr addr, void *buf, size_t len);
 void hook_write_mem(CPUState *cs, vaddr addr, const void *buf, size_t len);
 void hook_input_to_guest(CPUState *cs, vaddr addr, size_t len);
+size_t hook_ram_len(CPUState *cs, vaddr addr, size_t len);
+int hook_catch_fault(CPUState *cs, hook_data_fn fn, void *data);
 void hook_log(const char *fmt, ...) G_GNUC_PRINTF(1, 2);
 
 /* Architecture ABI used by the shared code (hooks/<arch>/abi.c). */
