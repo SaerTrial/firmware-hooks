@@ -8,10 +8,14 @@
 #ifndef FIRMWARE_HOOKS_HOOK_ENGINE_H
 #define FIRMWARE_HOOKS_HOOK_ENGINE_H
 
-#include "hooks/hook_api.h"
+#include "hw/core/cpu.h"
+#include "hooks/hook_library.h"
 #include "qapi/qmp/qdict.h"
 
-/* Read "symbols" and "patch" from the configuration; exits on any mistake. */
+/*
+ * Load the engine's hook library (firmware-hooks.so), then read "symbols",
+ * "boot" and "patch" from the configuration; exits on any mistake.
+ */
 void hook_load_config(QDict *conf, const char *config_path);
 /* If `pc` is patched: run its hook and return to the caller, then answer true. */
 bool hook_dispatch(CPUState *cs, vaddr pc);
@@ -46,6 +50,19 @@ bool hook_booting(void);
 const char *hook_boot_input(void);      /* path of boot.input, or NULL */
 /* "boot: <file> <message>" and exit(1): the boot input does not fit. */
 G_NORETURN void hook_boot_fail(const char *fmt, ...) G_GNUC_PRINTF(1, 2);
+
+/*
+ * The engine side of the calls in hook_api.h. Hook libraries reach them
+ * through the HookLibraryApi table that core.c hands each library.
+ */
+uint64_t hook_read_reg(CPUState *cs, unsigned reg);                  /* abi.c */
+void hook_write_reg(CPUState *cs, unsigned reg, uint64_t val);       /* abi.c */
+uint64_t hook_arg(CPUState *cs, unsigned n);                         /* abi.c */
+void hook_set_ret(CPUState *cs, uint64_t val);                       /* abi.c */
+void hook_read_mem(CPUState *cs, vaddr addr, void *buf, size_t len);
+void hook_write_mem(CPUState *cs, vaddr addr, const void *buf, size_t len);
+void hook_input_to_guest(CPUState *cs, vaddr addr, size_t len);
+void hook_log(const char *fmt, ...) G_GNUC_PRINTF(1, 2);
 
 /* Architecture ABI used by the shared code (hooks/<arch>/abi.c). */
 vaddr hook_arch_entry(uint64_t addr);   /* configured address -> block-entry PC */

@@ -1,7 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Shared hook machinery: registry, configuration, dispatch and guest memory. */
+/*
+ * Shared hook machinery: the hook library, registry, configuration, dispatch
+ * and guest memory.
+ */
 #include "qemu/osdep.h"
+#include <dlfcn.h>
 #include <glib/gstdio.h>
+#include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "qemu/log.h"
 #include "qapi/qmp/qlist.h"
@@ -14,6 +19,7 @@
 
 #define AMBIGUOUS UINTPTR_MAX   /* symbol listed twice with different addresses */
 #define NO_INPUT UINT64_MAX     /* copy_to_guest: plain values, not input bytes */
+#define HOOK_LIBRARY "firmware-hooks.so"    /* hooks.c, built by meson.build */
 
 typedef struct Patch {
     char *hook;
@@ -38,15 +44,6 @@ static struct {
     uint64_t blocks, reads;     /* counted while booting from boot.input */
 } boot;
 
-void hook_register(const char *name, hook_fn fn)
-{
-    if (!hooks) {
-        hooks = g_hash_table_new(g_str_hash, g_str_equal);
-    }
-    g_assert(!g_hash_table_contains(hooks, name));
-    g_hash_table_insert(hooks, (gpointer)name, fn);
-}
-
 /* True if a -d option is on. QEMU's log trace backend always sets LOG_TRACE. */
 static bool logging(void)
 {
@@ -54,18 +51,24 @@ static bool logging(void)
 }
 
 /* Both log calls run on every hook call, so they format nothing without -d. */
-void hook_log(const char *fmt, ...)
+static void G_GNUC_PRINTF(1, 0) hook_vlog(const char *fmt, va_list ap)
 {
     g_autofree char *msg = NULL;
-    va_list ap;
 
     if (!logging()) {
         return;
     }
-    va_start(ap, fmt);
     msg = g_strdup_vprintf(fmt, ap);
-    va_end(ap);
     hook_port_log(msg);
+}
+
+void hook_log(const char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    hook_vlog(fmt, ap);
+    va_end(ap);
 }
 
 /* "input[k]" for one byte, "input[k..k+len-1]" for more: the names the
@@ -244,7 +247,7 @@ static void add_patch(QDict *entry, int index)
     pc = sym ? symbol_pc(sym, where) : hook_arch_entry(config_num(addr, where));
 
     p = g_new0(Patch, 1);
-    p->fn = name && hooks ? g_hash_table_lookup(hooks, name) : NULL;
+    p->fn = name ? g_hash_table_lookup(hooks, name) : NULL;
     if (!p->fn) {
         g_autofree char *known = hook_names();
 
@@ -336,10 +339,82 @@ static void load_boot(QObject *obj, const char *config_path)
     boot.active = true;
 }
 
+/* ---- Hook libraries ---- */
+
+static const char *loading;     /* the hook library being loaded, for errors */
+
+/* A library registers a hook: its FIRMWARE_HOOK, by name. */
+static void register_hook(const char *name, hook_fn fn)
+{
+    if (g_hash_table_contains(hooks, name)) {
+        config_error("%s: hook \"%s\" is already registered", loading, name);
+    }
+    g_hash_table_insert(hooks, g_strdup(name), fn);
+}
+
+/* The calls in hook_api.h, as the engine hands them to each library. */
+static const HookLibraryApi library_api = {
+    .version = HOOK_LIBRARY_VERSION,
+    .size = sizeof(HookLibraryApi),
+    .register_hook = register_hook,
+    .arg = hook_arg,
+    .set_ret = hook_set_ret,
+    .read_reg = hook_read_reg,
+    .write_reg = hook_write_reg,
+    .reg_index = hook_reg_index,
+    .read_mem = hook_read_mem,
+    .write_mem = hook_write_mem,
+    .input_to_guest = hook_input_to_guest,
+    .vlog = hook_vlog,
+};
+
+/* Load a hook library and let it register its hooks. It stays loaded. */
+static void load_library(const char *path)
+{
+    void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    __typeof__(firmware_hooks_init) *init;
+
+    if (!lib) {
+        config_error("hooks: %s", dlerror());
+    }
+    init = dlsym(lib, "firmware_hooks_init");
+    if (!init) {
+        config_error("hooks: %s has no firmware_hooks_init()", path);
+    }
+    loading = path;
+    if (init(&library_api)) {
+        config_error("hooks: %s was built for another version of the engine; "
+                     "rebuild it", path);
+    }
+    loading = NULL;
+}
+
+/*
+ * The engine's own hook library. In a build tree it is hooks/firmware-hooks.so
+ * next to the engine binary; once installed, it is in QEMU's module directory.
+ */
+static char *engine_library(void)
+{
+    g_autofree char *built = g_build_filename(qemu_get_exec_dir(), "hooks", NULL);
+    const char *dirs[] = { built, CONFIG_QEMU_MODDIR };
+
+    for (int i = 0; i < ARRAY_SIZE(dirs); i++) {
+        char *path = g_build_filename(dirs[i], HOOK_LIBRARY, NULL);
+
+        if (g_file_test(path, G_FILE_TEST_EXISTS)) {
+            return path;
+        }
+        g_free(path);
+    }
+    config_error("hooks: %s is in neither %s nor %s; build the engine again",
+                 HOOK_LIBRARY, built, CONFIG_QEMU_MODDIR);
+}
+
 void hook_load_config(QDict *conf, const char *config_path)
 {
     QObject *obj = qdict_get(conf, "patch");
     QList *list = qobject_to(QList, obj);
+    g_autofree char *library = NULL;
     QListEntry *e;
     int i = 0;
 
@@ -347,6 +422,9 @@ void hook_load_config(QDict *conf, const char *config_path)
         config_error("symbolize_at_pc was removed: hook the function that "
                      "receives the input instead (docs/hook-api.md)");
     }
+    hooks = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    library = engine_library();
+    load_library(library);      /* its hooks: stub, HAL_Delay, uart_recv, ... */
     symbols = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     patches = g_hash_table_new(NULL, NULL);
     load_symbols(qdict_get(conf, "symbols"), config_path);

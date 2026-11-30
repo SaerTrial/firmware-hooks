@@ -1,9 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * The hooks. A configuration patch entry selects one by name; the dispatcher
- * then runs it and returns to the patched function's caller.
+ * then runs it and returns to the patched function's caller. Each engine builds
+ * this file into firmware-hooks.so and loads it at startup (meson.build).
  */
-#include "hooks/hook_api.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "hook_api.h"
 
 #define MAX_MSG_LEN 256
 
@@ -51,7 +55,7 @@ FIRMWARE_HOOK(uart_printf)
     unsigned arg = 1;
     char *p = fmt;
 
-    g_assert(ptr);
+    assert(ptr);
     hook_read_mem(cs, ptr, fmt, MAX_MSG_LEN);
     while (arg <= 3) {
         char *pct = strchr(p, '%');

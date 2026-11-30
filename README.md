@@ -3,7 +3,8 @@
 Hooks that replace firmware functions in two QEMU-based engines:
 `SaerTrial/triforce-qemu` (the AFL fuzzer) and `SaerTrial/concolic-executor`
 (the concolic executor). Both include this repository as their `hooks`
-submodule, so a hook is written once and runs in both.
+submodule, so a hook is written once and runs in both. Each engine builds the
+hooks into a library, `firmware-hooks.so`, and loads it when it starts.
 
 The full design, with examples, is `docs/hook-api.md` in
 `SaerTrial/concolic-fuzzing`.
@@ -13,8 +14,11 @@ The full design, with examples, is `docs/hook-api.md` in
 | File | Who uses it | What it holds |
 | --- | --- | --- |
 | `hooks.c` | you | The hooks: `stub`, `HAL_Delay`, `uart_recv`, `uart_printf`. |
-| `hook_api.h` | hooks | `FIRMWARE_HOOK`, arguments, return value, guest memory, input. |
-| `core.c` | engines | Hook registry, `symbols`/`patch` configuration, dispatch, page-by-page copies, the tape log. |
+| `hook_api.h` | hooks | `FIRMWARE_HOOK`, arguments, return value, guest memory, input. No QEMU header. |
+| `hook_library.h` | engines, hook libraries | The table of engine calls that an engine hands a hook library. |
+| `hook_library.c` | hook libraries | Queues each `FIRMWARE_HOOK` and registers it when the engine loads the library. |
+| `meson.build` | engines | Builds `hooks.c` into `firmware-hooks.so`, next to the engine binary. |
+| `core.c` | engines | Loads the hook library; hook registry, `symbols`/`patch` configuration, dispatch, page-by-page copies, the tape log. |
 | `arm/abi.c` | core | ARM calling convention: r0-r3 then stack, r0 return, `bx lr`. |
 | `hook_engine.h` | engines | What engines call, and the five-call port they implement. |
 
@@ -35,6 +39,35 @@ FIRMWARE_HOOK(uart_recv)                 /* the name the configuration uses */
 
 Nothing else: no registration table, no engine code. An unknown name in a
 configuration stops both engines at startup and lists the registered hooks.
+
+To try a change in one engine, edit `hooks/hooks.c` in its checkout and
+rebuild only the library; the engine binary is not rebuilt:
+
+```sh
+ninja -C build hooks/firmware-hooks.so
+```
+
+## The hook library
+
+`meson.build` builds `hooks.c` into `hooks/firmware-hooks.so` in the engine's
+build directory, next to `qemu-system-arm`. When the machine reads its
+configuration, `core.c` loads that library before it checks any `patch`
+entry, so nobody has to name the library. After `ninja install`, the engine
+looks for it in QEMU's module directory instead.
+
+`hook_api.h` includes no QEMU header. Its calls reach the engine through a
+table, `HookLibraryApi` in `hook_library.h`, which `core.c` hands the library's
+one exported function, `firmware_hooks_init()`. The table starts with a
+version and its size, so an engine refuses a library built for a different
+table. Inside the library, `CPUState` is an opaque type that a hook only
+passes on.
+
+A library that cannot be used stops the engine at startup:
+
+```text
+qemu-system-arm: hooks: firmware-hooks.so is in neither .../build/hooks nor /usr/local/lib/x86_64-linux-gnu/qemu; build the engine again
+qemu-system-arm: hooks: .../build/hooks/firmware-hooks.so was built for another version of the engine; rebuild it
+```
 
 ## Engine port
 
@@ -72,6 +105,8 @@ input at the target. `docs/firmware-configuration.md` in `concolic-fuzzing`
 describes the fields.
 
 ## Updating consumers
+
+A hook change still goes through both engines, so that they run the same hooks:
 
 1. Commit and push the hook change here.
 2. Point the `hooks` gitlink of both QEMU forks at that same commit.
